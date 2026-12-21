@@ -308,7 +308,7 @@ The whole current setup. Read it before changing anything and after any `ok: fal
 | `spotRecess` | The Spotlight is drawn set into the wall. |
 | `seasonSpot`, `seasonBg` | Around holidays, the season's films take the Spotlight; the season's backdrop frames it. |
 | `pauseCard` | The information card over a paused film. |
-| `bg`, `bgColour` | The background behind every page: `black`, `film` (the highlighted film's picture) or `colour` (`bgColour`). |
+| `bg`, `bgColour` | The background behind every page: `look` (each preset look's own colours on Home, Charcoal elsewhere; Zinedock 1.3.0 and later, the starting value), `black`, `film` (the highlighted film's picture) or `colour` (`bgColour`). |
 | `playAnim` | The animation before a film starts: `discs` (discs only), `all` (films and TV), `off`. |
 | `delay`, `delays` | How long before an automatic trailer starts, in milliseconds; one of `delays`. |
 | `poster`, `posters` | Poster size: one of `posters[].key`. |
@@ -370,7 +370,7 @@ read text on and was stored darker (the stored colour).
 |---|---|
 | `spotShow`, `seasonSpot`, `seasonBg`, `spotRecess` | `true` / `false` |
 | `trailers` | `{"spot":…, "rows":…, "info":…}`, each `off`, `silent` or `sound`; any of the three, applied spot, rows, info. `spot` is skipped while the Spotlight is hidden. |
-| `bg` | `black`, `film` or `colour`; with `colour`, also `bgColour` as `#rrggbb`. |
+| `bg` | `look` (Zinedock 1.3.0 and later), `black`, `film` or `colour`; with `colour`, also `bgColour` as `#rrggbb`. |
 | `playAnim` | `discs`, `all` or `off` |
 | `pauseCard` | `true` / `false` |
 | `delay` | One of `state.delays`, in milliseconds |
