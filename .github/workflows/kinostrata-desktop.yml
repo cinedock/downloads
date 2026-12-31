@@ -1,0 +1,233 @@
+# Builds Kinostrata Desktop for Windows and macOS and puts it on this repository's Releases page.
+# Started by hand by the maintainers. The log is public, so tool output goes to a file and only results are printed.
+name: Kinostrata Desktop
+run-name: Kinostrata Desktop ${{ inputs.ref }} (${{ inputs.publish && 'publish' || 'test' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source tag, branch or commit
+        required: true
+      publish:
+        description: Publish when all three editions succeed (the source must be a container-v tag)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kinostrata-desktop
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'cinedock/downloads' && github.ref == 'refs/heads/main'
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            architecture: x64
+            suffix: Windows-x64.exe
+          - runner: macos-15-intel
+            platform: macos
+            architecture: x64
+            suffix: macOS-Intel.zip
+          - runner: macos-latest
+            platform: macos
+            architecture: arm64
+            suffix: macOS-Apple-Silicon.zip
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: cinedock/cinedock
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.KINOSTRATA_SOURCE_TOKEN }}
+          persist-credentials: false
+          show-progress: false
+          fetch-depth: 0
+
+      - name: Check the version
+        env:
+          REF: ${{ inputs.ref }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unreadable version"; exit 1; }
+          if [ "$PUBLISH" = "true" ]; then
+            [ "$REF" = "container-v$version" ] || { echo "::error::Publishing needs the tag container-v$version"; exit 1; }
+            [ "$(git rev-list -n 1 "refs/tags/$REF")" = "$(git rev-parse HEAD)" ] || { echo "::error::Tag and source differ"; exit 1; }
+            [ -f release-gate.json ] && [ "$(jq -r .version release-gate.json)" = "$version" ] \
+              || { echo "::error::The release check has not passed for $version"; exit 1; }
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ARTIFACT=Kinostrata-Desktop-$version-${{ matrix.suffix }}" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -r packaging/requirements-desktop.txt
+
+      - name: Run the tests
+        run: |
+          set -uo pipefail
+          python -m unittest discover -s tests > "$RUNNER_TEMP/tests.log" 2>&1; code=$?
+          grep -E '^(Ran [0-9]+ tests|OK|FAILED \()' "$RUNNER_TEMP/tests.log" || true
+          grep -oE '^(FAIL|ERROR): [A-Za-z0-9_]+' "$RUNNER_TEMP/tests.log" || true
+          exit $code
+
+      - name: Prepare ffmpeg and icons
+        run: |
+          set -uo pipefail
+          { python packaging/download_ffmpeg.py ${{ matrix.platform }} ${{ matrix.architecture }} \
+              && python packaging/build_assets.py; } > "$RUNNER_TEMP/assets.log" 2>&1 \
+            || { echo "::error::ffmpeg or the icons could not be prepared"; exit 1; }
+
+      - name: Add the service keys
+        env:
+          TMDB_PROJECT_KEY: ${{ secrets.TMDB_PROJECT_KEY }}
+          FANART_PROJECT_KEY: ${{ secrets.FANART_PROJECT_KEY }}
+        run: |
+          set -euo pipefail
+          for name in TMDB FANART; do
+            var="${name}_PROJECT_KEY"
+            value="$(printf '%s' "${!var}" | tr -d '[:space:]')"
+            [[ "$value" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::$var is missing or malformed"; exit 1; }
+            printf '%s' "$value" > "app/$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')_project_key"
+          done
+
+      - name: Build
+        env:
+          CINEDOCK_DESKTOP_VERSION: ${{ env.VERSION }}
+          CINEDOCK_TARGET_ARCH: ${{ matrix.architecture == 'x64' && 'x86_64' || 'arm64' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform == 'macos' && '12.0' || '' }}
+        run: |
+          set -uo pipefail
+          pyinstaller --noconfirm --clean --distpath packaging/dist --workpath packaging/build \
+            packaging/CineDock.spec > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo "::error::The build failed"; exit 1; }
+
+      - name: Start and check the Windows edition
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP "smoke.txt"
+          $proc = Start-Process -FilePath (Resolve-Path "packaging/dist/Kinostrata.exe") `
+            -ArgumentList "--smoke-test","--expected-version",$env:VERSION,"--smoke-report",$report `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/smoke.out" `
+            -RedirectStandardError "$env:RUNNER_TEMP/smoke.err"
+          if ($proc.ExitCode -ne 0) { Write-Output "::error::It did not start"; exit 1 }
+          if ((Get-Content -Raw $report).Trim() -ne "PASSED") { Write-Output "::error::Its check failed"; exit 1 }
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item packaging/dist/Kinostrata.exe "release/$env:ARTIFACT"
+          $hash = (Get-FileHash -Algorithm SHA256 "release/$env:ARTIFACT").Hash.ToLowerInvariant()
+          "$hash  $env:ARTIFACT" | Set-Content -Encoding ascii "release/$env:ARTIFACT.sha256"
+
+      - name: Start and check the macOS edition
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          app=packaging/dist/Kinostrata.app
+          report="$RUNNER_TEMP/smoke.txt"
+          "$app/Contents/MacOS/Kinostrata" --smoke-test --expected-version "$VERSION" --smoke-report "$report" \
+            > "$RUNNER_TEMP/smoke.out" 2>&1 || { echo "::error::It did not start"; exit 1; }
+          test "$(tr -d '\r\n' < "$report")" = "PASSED"
+          lipo "$app/Contents/MacOS/Kinostrata" -verify_arch "${{ matrix.architecture == 'x64' && 'x86_64' || 'arm64' }}"
+          test "$(defaults read "$PWD/$app/Contents/Info" CFBundleShortVersionString)" = "$VERSION"
+          mkdir -p release
+          ditto -c -k --sequesterRsrc --keepParent "$app" "release/$ARTIFACT"
+          (cd release && shasum -a 256 "$ARTIFACT" > "$ARTIFACT.sha256")
+
+      - name: Show the result
+        run: cat "release/$ARTIFACT.sha256"
+
+      # A draft is not public, so a run that stops here leaves nothing on show.
+      - name: Put it on the draft release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOWNLOADS_REPO: cinedock/downloads
+        run: |
+          set -euo pipefail
+          TAG="desktop-v${VERSION}"
+          state="$(gh release view "$TAG" --repo "$DOWNLOADS_REPO" --json isDraft --jq .isDraft 2>/dev/null || echo absent)"
+          if [ "$state" = "false" ]; then
+            echo "::error::$TAG is already published and cannot be changed"; exit 1
+          fi
+          for i in 1 2 3 4 5; do
+            gh release view "$TAG" --repo "$DOWNLOADS_REPO" >/dev/null 2>&1 && break
+            gh release create "$TAG" --repo "$DOWNLOADS_REPO" --draft --title "Kinostrata Desktop ${VERSION}" \
+              --notes "Draft: waiting for all three editions." >/dev/null 2>&1 && break
+            sleep $((i * 5))
+          done
+          gh release upload "$TAG" --repo "$DOWNLOADS_REPO" --clobber "release/$ARTIFACT" "release/$ARTIFACT.sha256"
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: cinedock/cinedock
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.KINOSTRATA_SOURCE_TOKEN }}
+          persist-credentials: false
+          show-progress: false
+
+      - name: Publish once every file is there and verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOWNLOADS_REPO: cinedock/downloads
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          TAG="desktop-v${version}"
+          work="$(mktemp -d)"
+          gh release download "$TAG" --repo "$DOWNLOADS_REPO" --dir "$work"
+          for suffix in Windows-x64.exe macOS-Intel.zip macOS-Apple-Silicon.zip; do
+            for want in "Kinostrata-Desktop-${version}-${suffix}" "Kinostrata-Desktop-${version}-${suffix}.sha256"; do
+              test -s "$work/$want" || { echo "::error::$want is missing - refusing to publish a partial release"; exit 1; }
+            done
+          done
+          ( cd "$work" && for s in *.sha256; do sha256sum -c "$s"; done )
+          awk -v v="## $version " 'index($0, v) == 1 {inside = 1; next} inside && /^## / {exit} inside {print}' \
+            CHANGELOG.md > "$work/notes.md"
+          test -s "$work/notes.md"
+          # The TV app's download links follow the release marked Latest, so this one must never take it.
+          gh release edit "$TAG" --repo "$DOWNLOADS_REPO" --draft=false --latest=false \
+            --title "Kinostrata Desktop ${version}" --notes-file "$work/notes.md"
+          latest="$(gh release list --repo "$DOWNLOADS_REPO" --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')"
+          case "$latest" in
+            desktop-v*) echo "::error::$latest wears Latest - the TV download link is broken"; exit 1 ;;
+          esac
+          echo "Published $TAG. Latest is still $latest."
